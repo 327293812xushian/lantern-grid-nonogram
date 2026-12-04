@@ -1,573 +1,503 @@
-// Exact nonogram constraint propagation and deterministic lookahead search.
-// Node 22+, no dependencies. MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR are optional.
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import {mkdirSync, readdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
 
-const OPEN = 0, WHITE = 1, BLACK = 2;
-const TOTAL_WORK = 4_000_000_000;
-const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const output = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-type Line = {
-  indices: Int32Array;
-  clue: number[];
-  left: Int16Array;
-  right: Int16Array;
-  cache: Map<string, Float32Array | null>;
-};
-type State = {
-  board: Uint8Array;
-  odds: Float32Array[];
-  remaining: number;
-};
-type Move = { cell: number; value: number };
-
-function lineData(indices: Int32Array, clue: number[]): Line {
-  // Each run must begin no earlier than the space taken by all preceding runs.
-  const left = new Int16Array(clue.length + 1);
-  const right = new Int16Array(clue.length + 1);
-  for (let j = 1; j <= clue.length; j++) left[j] = left[j - 1] + clue[j - 1] + +(j < clue.length);
-  right[clue.length] = indices.length;
-  for (let j = clue.length - 1; j >= 0; j--) right[j] = right[j + 1] - clue[j] - +(j + 1 < clue.length);
-  return { indices, clue, left, right, cache: new Map() };
+// A state counts consumed symbols of the shortest legal line. White loops
+// absorb arbitrary slack before/between/after runs. Black edges must advance.
+function makeMachine(clue) {
+  const white = [0], black = [-1];
+  let end = 0;
+  for (const [i, length] of clue.entries()) {
+    if (i) { white[end] = end + 1; end++; white.push(end); black.push(-1); }
+    for (let j = 0; j < length; j++) {
+      black[end] = end + 1;
+      end++;
+      white.push(-1);
+      black.push(-1);
+    }
+  }
+  white[end] = end;
+  return {white, black};
 }
 
-class Puzzle {
-  width: number;
-  height: number;
-  lines: Line[];
-  mask: Uint8Array;
-  forward: Float64Array;
-  backward: Float64Array;
-  covered: Float64Array;
-  weightCache: Float64Array;
-  canWhite: Uint8Array;
-  canBlackEnd: Int16Array;
-  beforeWhite: Int16Array;
-  queued: Uint8Array;
-  queue: Int32Array;
-  work = 0;
-  limit = 0;
-  cacheLimit: number;
-  answer: Uint8Array | null = null;
-  count: number;
-  variant = 0;
-  msgRow: Float64Array;
-  msgCol: Float64Array;
-  beliefOut: Float64Array;
-  bpCalls = 0;
-
-  constructor(source: string) {
-    const lines = source.trim().split(/\r?\n/);
-    const [w, h] = lines[0].trim().split(/\s+/).map(Number);
-    this.width = w;
-    this.height = h;
-    this.count = w * h;
-    this.msgRow = new Float64Array(this.count);
-    this.msgCol = new Float64Array(this.count);
-    this.beliefOut = new Float64Array(this.count);
-    const clues = lines.slice(1).map(s => s.trim() === '0' ? [] : s.trim().split(/\s+/).map(Number));
-    this.lines = clues.map((clue, id) => lineData(
-      id < h ? Int32Array.from({ length: w }, (_, x) => id * w + x)
-             : Int32Array.from({ length: h }, (_, y) => y * w + id - h),
-      clue,
-    ));
-    const n = Math.max(w, h);
-    this.mask = new Uint8Array(n);
-    this.beforeWhite = new Int16Array(n + 1);
-    this.forward = new Float64Array((n + 1) * (n + 1));
-    this.backward = new Float64Array(this.forward.length);
-    this.weightCache = new Float64Array(this.forward.length);
-    this.covered = new Float64Array(n + 1);
-    this.canWhite = new Uint8Array(n);
-    this.canBlackEnd = new Int16Array(n);
-    this.queue = new Int32Array(w + h + 1);
-    this.queued = new Uint8Array(w + h);
-    this.cacheLimit = this.count > 1600 ? 320 : 160;
+// At the fixed point, every remaining color has a supporting complete path
+// in each of the cell's two lines. Only proven assignments enter the root.
+function rootBoard(w,h,clues) {
+  const board = new Uint8Array(w*h);
+  const machines = clues.map(makeMachine);
+  const q = clues.map((_, i) => i);
+  const queued = new Uint8Array(w+h).fill(1);
+  for (let head=0; head<q.length; head++) {
+    const id=q[head], row=id<h, n=row?w:h, step=row?1:w, first=row?id*w:id-h;
+    queued[id]=0;
+    const {white,black}=machines[id], k=white.length;
+    const forwards=new Uint8Array((n+1)*k), backs=new Uint8Array((n+1)*k);
+    forwards[0]=1;
+    backs[n*k+k-1]=1;
+    for (let p=0; p<n; p++) {
+      const o=p*k, next=o+k, v=board[first+p*step];
+      for (let a=0; a<k; a++) if (forwards[o+a]) {
+        if (v!==2 && white[a]>=0) forwards[next+white[a]]=1;
+        if (v!==1 && black[a]>=0) forwards[next+black[a]]=1;
+      }
+    }
+    if (!forwards[n*k+k-1]) throw Error('contradictory clues');
+    for (let p=n-1; p>=0; p--) {
+      const o=p*k, next=o+k, c=first+p*step, v=board[c];
+      let canWhite=false, canBlack=false;
+      for (let a=0; a<k; a++) if (forwards[o+a]) {
+        const wa=v!==2 && white[a]>=0 && backs[next+white[a]];
+        const ba=v!==1 && black[a]>=0 && backs[next+black[a]];
+        if (wa || ba) backs[o+a]=1;
+        if (wa) canWhite=true;
+        if (ba) canBlack=true;
+      }
+      if (!v && (!canWhite || !canBlack)) {
+        board[c]=canBlack?2:1;
+        const other=row?h+p:p;
+        if (!queued[other]) {queued[other]=1; q.push(other);}
+      }
+    }
   }
+  return board;
+}
 
-  analyze(board: Uint8Array, line: Line): Float32Array | null {
-    const { indices, clue, left, right, cache } = line;
-    const n = indices.length, stride = n + 1, k = clue.length;
-    const { mask, beforeWhite, forward: f, backward: b, covered, canWhite, canBlackEnd } = this;
-    // A line key packs at most 14 cells per UTF-16 pair, without allocations for substrings.
-    let key = '', word = 0, shift = 0, known = 0;
-    for (let p = 0; p < n; p++) {
-      const value = board[indices[p]];
-      mask[p] = value;
-      word |= value << shift;
-      shift += 2;
-      known += +(value !== OPEN);
-      if (shift === 28) {
-        key += String.fromCharCode(word & 16383, word >>> 14);
-        shift = word = 0;
-      }
-    }
-    if (shift) key += String.fromCharCode(word & 16383, word >>> 14);
-    this.work += n + 30;
-    const cached = cache.get(key);
-    if (cached !== undefined) return cached;
-    if (cache.size >= this.cacheLimit) cache.clear();
-    if (known === n) {
-      let run = 0, j = 0;
-      for (let p = 0; p <= n; p++) {
-        if (p < n && mask[p] === BLACK) { run++; }
-        else if (run) {
-          if (run !== clue[j++]) { cache.set(key, null); return null; }
-          run = 0;
-        }
-      }
-      const result = j === k ? new Float32Array(0) : null;
-      cache.set(key, result);
-      return result;
-    }
-    this.work += (k + 1) * (right[0] + 1) * 4;
-    for (let p = 0; p < n; p++) beforeWhite[p + 1] = mask[p] === WHITE ? p + 1 : beforeWhite[p];
-    const size = (k + 1) * stride;
-    f.fill(0, 0, size);
-    b.fill(0, 0, size);
-    covered.fill(0, 0, n + 1);
-    canWhite.fill(0, 0, n);
-    canBlackEnd.fill(0, 0, n);
-    // A graph node (j,p) has consumed p cells and j whole runs. The edge for
-    // a nonfinal run consumes its mandatory trailing white separator as well.
-    f[0] = 1;
-    for (let j = 0; j <= k; j++) {
-      const offset = j * stride, next = offset + stride;
-      const len = clue[j], separator = +(j + 1 < k);
-      for (let p = left[j]; p <= right[j]; p++) {
-        const a = f[offset + p];
-        if (!a) continue;
-        if (p < right[j] && mask[p] !== BLACK) f[offset + p + 1] += a;
-        const end = p + len;
-        if (j < k && beforeWhite[end] <= p && (!separator || mask[end] !== BLACK)) {
-          f[next + end + separator] += a;
-        }
-      }
-    }
-    const total = f[k * stride + n];
-    if (!total) { cache.set(key, null); return null; }
+function loadPuzzle(id) {
+  const [size,...defs]=readFileSync(join(inputDir,id,'puzzle.txt'),'utf8').trim().split(/\r?\n/);
+  const [w,h]=size.trim().split(/\s+/).map(Number);
+  const clues=defs.map(s=>s.trim()==='0'?[]:s.trim().split(/\s+/).map(Number));
+  return {id,w,h,clues,board:rootBoard(w,h,clues),solved:false};
+}
 
-    b[k * stride + n] = 1;
-    for (let j = k; j >= 0; j--) {
-      const offset = j * stride, next = offset + stride;
-      const len = clue[j], separator = +(j + 1 < k);
-      for (let p = right[j]; p >= left[j]; p--) {
-        const a = f[offset + p];
-        if (!a) continue;
-        if (p < right[j] && mask[p] !== BLACK) {
-          const suffix = b[offset + p + 1];
-          if (suffix) {
-            b[offset + p] += suffix;
-            canWhite[p] = 1;
-          }
-        }
-        const end = p + len;
-        if (j < k && beforeWhite[end] <= p && (!separator || mask[end] !== BLACK)) {
-          const suffix = b[next + end + separator];
-          if (suffix) {
-            b[offset + p] += suffix;
-            const paths = a * suffix;
-            covered[p] += paths;
-            covered[end] -= paths;
-            if (end > canBlackEnd[p]) canBlackEnd[p] = end;
-            if (separator) canWhite[end] = 1;
-          }
-        }
+// Reflection and transposition give equivalent search spaces with different
+// deterministic tie breaking. Always map back before independent validation.
+function orient(p,mode) {
+  const transpose=!!(mode&1), rx=!!(mode&2), ry=!!(mode&4);
+  const w=transpose?p.h:p.w, h=transpose?p.w:p.h;
+  const rows=transpose?p.clues.slice(p.h):p.clues.slice(0,p.h);
+  const cols=transpose?p.clues.slice(0,p.h):p.clues.slice(p.h);
+  if (ry) rows.reverse();
+  if (rx) cols.reverse();
+  const clues=rows.map(c=>rx?c.slice().reverse():c).concat(cols.map(c=>ry?c.slice().reverse():c));
+  const map=new Int32Array(w*h);
+  const board=new Uint8Array(w*h);
+  for (let y=0; y<h; y++) for (let x=0; x<w; x++) {
+    const sx=rx?w-1-x:x, sy=ry?h-1-y:y;
+    const from=transpose?sx*p.w+sy:sy*p.w+sx;
+    map[y*w+x]=from;
+    board[y*w+x]=p.board[from];
+  }
+  return {w,h,clues,board,map};
+}
+
+function satisfies(p,board) {
+  if (board.some(v=>v!==1 && v!==2)) return false;
+  return p.clues.every((clue,i)=>{
+    const row=i<p.h, length=row?p.w:p.h, stride=row?1:p.w, start=row?i*p.w:i-p.h;
+    let r=0, j=0;
+    for (let t=0;t<=length;t++) {
+      if (t<length && board[start+t*stride]===2) r++;
+      else if (r) {
+        if (clue[j++]!==r) return false;
+        r=0;
       }
     }
-    // Boolean support is evaluated separately from floating-point counts.
-    // This way cancellation in the range sums can never cause a false deduction.
-    let last = 0, sum = 0;
-    const result = new Float32Array(n + 1);
-    result[n] = Math.log2(total);
-    for (let p = 0; p < n; p++) {
-      sum += covered[p];
-      last = Math.max(last, canBlackEnd[p]);
-      result[p] = last <= p ? 0 : !canWhite[p] ? 1 : Math.max(1e-6, Math.min(1 - 1e-6, sum / total));
-    }
-    cache.set(key, result);
+    return j===clue.length;
+  });
+}
+
+function save(p,board) {
+  const rows=[];
+  for (let y=0;y<p.h;y++) {
+    let row='';
+    for (let x=0;x<p.w;x++) row+=board?.[y*p.w+x]===2?'#':'.';
+    rows.push(row);
+  }
+  mkdirSync(join(outputDir,p.id),{recursive:true});
+  writeFileSync(join(outputDir,p.id,'solution.txt'),rows.join('\n')+'\n');
+}
+
+/**
+ * Generalized arc consistency for the row/column regular constraints. Each
+ * surviving edge lies on a complete line path. Trail-on-delete makes branch
+ * propagation and rollback proportional to the part of the diagram affected.
+ * Cells are 0 unknown, 1 white, 2 black. The counters and nearest partial assignment feed the shared portfolio.
+ */
+function solveMdd(width, height, clues, board, budget, stats, style, hint, bias, frontier) {
+  const [warm, refresh, cap, blend, jitter, faults, initialCut, neighbor, seedBias] =
+    [[5,10,5,0.6,0.12,0.50,96,0,0],
+     [24,6,8,0.55,0.20,0.05,22,0,0],
+     [32,12,8,0.4,0.9,0.12,14,0.5,0.25]][style];
+  const cells = width * height;
+  let bestOpen=cells+1;
+  const lines = [];
+  const source = [], target = [], label = [], next = [];
+  const in0 = [], in1 = [], out0 = [], out1 = [];
+  const heads = new Int32Array(cells * 4).fill(-1);
+  const support = new Int16Array(cells * 4);
+  let work = 0;
+  let largestComponent = 0;
+  function report(result) {
+    stats.work = work;
     return result;
   }
-
-  propagate(state: State, moves: Move[] | null): boolean {
-    const queue = this.queue, queued = this.queued;
-    const ring = queue.length;
-    let head = 0, tail = 0;
-    queued.fill(0);
-    const add = (line: number) => {
-      if (!queued[line]) {
-        queued[line] = 1;
-        queue[tail] = line;
-        tail = (tail + 1) % ring;
-      }
-    };
-    const { width: w, height: h, lines } = this;
-    if (!moves) {
-      for (let id = 0; id < lines.length; id++) add(id);
-    } else {
-      for (const {cell, value} of moves) {
-        const old = state.board[cell];
-        if (old !== OPEN) { if (old !== value) return false; continue; }
-        state.board[cell] = value;
-        state.remaining--;
-        add((cell / w) | 0);
-        add(h + cell % w);
+  function newNode() {
+    in0.push(-1); in1.push(-1); out0.push(-1); out1.push(-1);
+    return in0.length - 1;
+  }
+  function edge(a, b, lit) {
+    const e = source.length;
+    source.push(a); target.push(b); label.push(lit);
+    next.push(heads[lit]); heads[lit] = e; support[lit]++;
+    if (out0[a] < 0) out0[a] = e; else out1[a] = e;
+    if (in0[b] < 0) in0[b] = e; else in1[b] = e;
+  }
+  for (let line = 0; line < clues.length; line++) {
+    const row = line < height, n = row ? width : height;
+    const ix = Int32Array.from({length: n}, (_, p) => row ? line * width + p : p * width + line - height);
+    const {white, black} = makeMachine(clues[line]);
+    const q = white.length - 1;
+    const stride = q + 1, size = (n + 1) * stride;
+    const fw = new Uint8Array(size), bw = new Uint8Array(size);
+    fw[0] = 1; bw[n * stride + q] = 1;
+    for (let p = 0; p < n; p++) {
+      const o = p * stride, v = board[ix[p]];
+      for (let s = 0; s < stride; s++) if (fw[o+s]) {
+        if (v !== 2 && white[s] >= 0) fw[o+stride+white[s]] = 1;
+        if (v !== 1 && black[s] >= 0) fw[o+stride+black[s]] = 1;
       }
     }
-    while (head !== tail) {
-      const id = queue[head];
-      head = (head + 1) % ring;
-      queued[id] = 0;
-      const line = lines[id];
-      const odds = this.analyze(state.board, line);
-      if (!odds) return false;
-      state.odds[id] = odds;
-      if (!odds.length) continue;
-      const pos = line.indices;
-      for (let i = 0; i < pos.length; i++) {
-        const cell = pos[i];
-        if (state.board[cell] || (odds[i] !== 0 && odds[i] !== 1)) continue;
-        state.board[cell] = odds[i] === 1 ? BLACK : WHITE;
-        state.remaining--;
-        // These forced cells remove no solutions from the line that inferred them.
-        add(id < h ? h + cell % w : (cell / w) | 0);
+    if (!fw[n * stride + q]) return report(null);
+    for (let p = n-1; p >= 0; p--) {
+      const o = p * stride, v = board[ix[p]];
+      for (let s = 0; s < stride; s++) if (fw[o+s]) {
+        bw[o+s] = +(v !== 2 && white[s] >= 0 && bw[o+stride+white[s]] ||
+                    v !== 1 && black[s] >= 0 && bw[o+stride+black[s]]);
+      }
+    }
+    const ids = new Int32Array(size).fill(-1), cuts = [];
+    for (let p = 0; p <= n; p++) {
+      cuts.push(in0.length);
+      for (let s = 0; s < stride; s++) if (bw[p*stride+s]) ids[p*stride+s] = newNode();
+    }
+    cuts.push(in0.length);
+    const begin = source.length;
+    for (let p = 0; p < n; p++) {
+      const o = p * stride, cell = ix[p], v = board[cell], lit = 4 * cell + (row ? 0 : 2);
+      for (let s = 0; s < stride; s++) {
+        const a = ids[o+s];
+        if (a < 0) continue;
+        if (v !== 2 && white[s] >= 0 && ids[o+stride+white[s]] >= 0) edge(a, ids[o+stride+white[s]], lit);
+        if (v !== 1 && black[s] >= 0 && ids[o+stride+black[s]] >= 0) edge(a, ids[o+stride+black[s]], lit+1);
+      }
+    }
+    lines.push({cuts, ix, begin, end: source.length});
+  }
+  const ne = source.length, nn = in0.length;
+  const inc = Uint8Array.from(in0, (e, u) => +(e >= 0) + +(in1[u] >= 0));
+  const out = Uint8Array.from(out0, (e, u) => +(e >= 0) + +(out1[u] >= 0));
+  const live = new Uint8Array(ne).fill(1), trail = new Int32Array(ne);
+  let nt = 0;
+  const queue = [];
+  const queuedCause = [];
+  const removedBy = new Int32Array(ne);
+  const inReason = 1 + cells, outReason = inReason + nn, colorReason = outReason + nn;
+  const visited = new Int32Array(colorReason + support.length);
+  let serial = 0, badLit = -1;
+  function enqueue(e, cause) {
+    if (e >= 0 && live[e]) {queue.push(e); queuedCause.push(cause);}
+  }
+  function eraseLiteral(lit, cause) {
+    for (let e = heads[lit]; e >= 0; e = next[e]) if (live[e]) enqueue(e, cause);
+  }
+  let conflict = -1;
+  function propagate() {
+    conflict = -1;
+    while (queue.length) {
+      const e = queue.pop(), cause = queuedCause.pop();
+      if (!live[e]) continue;
+      live[e] = 0; removedBy[e] = cause; trail[nt++] = e; work++;
+      const a = source[e], b = target[e], lit = label[e];
+      --out[a]; --inc[b]; --support[lit];
+      if (!out[a]) {
+        enqueue(in0[a], outReason+a);
+        enqueue(in1[a], outReason+a);
+      }
+      if (!inc[b]) {
+        enqueue(out0[b], inReason+b);
+        enqueue(out1[b], inReason+b);
+      }
+      if (support[lit] === 0) {
+        if (!support[lit ^ 1]) { queue.length = queuedCause.length = 0; badLit = lit; conflict = lit >> 2; return false; }
+        eraseLiteral(lit ^ 2, colorReason+lit);
       }
     }
     return true;
   }
-
-  clone(state: State): State {
-    this.work += this.count + this.lines.length;
-    return { board: state.board.slice(), odds: state.odds.slice(), remaining: state.remaining };
+  // A color disappears when every edge carrying it has died. A node
+  // disappears when its last incoming/outgoing edge dies. Following these
+  // witnesses back to decisions yields a sound nogood over the current path.
+  function explain(frames) {
+    const facts = [colorReason + badLit, colorReason + (badLit ^ 1)];
+    const required = new Set();
+    serial++;
+    let walked = 0;
+    while (facts.length) {
+      const reason = facts.pop();
+      if (!reason || visited[reason] === serial) continue;
+      visited[reason] = serial;
+      if (++walked > 12000) {
+        work += walked;
+        return new Set(frames.map(f => f.cell));
+      }
+      if (reason < inReason) required.add(reason-1);
+      else if (reason < colorReason) {
+        const input = reason < outReason;
+        const u = reason - (input ? inReason : outReason);
+        const a = input ? in0[u] : out0[u], b = input ? in1[u] : out1[u];
+        if (a >= 0) facts.push(removedBy[a]);
+        if (b >= 0) facts.push(removedBy[b]);
+      } else {
+        for (let e = heads[reason-colorReason]; e >= 0; e = next[e]) facts.push(removedBy[e]);
+      }
+    }
+    work += walked;
+    return required;
   }
-
-  // Sum-product messages between the row and column constraints. These are
-  // strictly a branching heuristic: no cell is ever forced by a soft message.
-  beliefs(state: State): Float64Array {
-    const { count, width: w, height: h, lines } = this;
-    const grid = state.board;
-    const mh = this.msgRow, mv = this.msgCol;
-    const white = new Float64Array(Math.max(w, h));
-    const black = new Float64Array(white.length);
-    const cum = new Float64Array(white.length + 1);
-    const nw = new Int16Array(white.length + 1);
-    const cover = new Float64Array(white.length + 1);
-    const fw = this.forward, bw = this.backward;
-    for (let step = 0, rounds = this.bpCalls++ === 0 ? 4 : 1; step < rounds; step++) {
-      for (let id = 0; id < lines.length; id++) {
-        const ln = lines[id], ix = ln.indices, c = ln.clue;
-        const n = ix.length, stride = n + 1, k = c.length;
-        if (!state.odds[id].length) continue;
-        const inMsg = id < h ? mv : mh, outMsg = id < h ? mh : mv;
-        cum[0] = 0; nw[0] = 0;
-        for (let p = 0; p < n; p++) {
-          const cell = ix[p], v = grid[cell];
-          white[p] = v === BLACK ? 0 : 1;
-          black[p] = v === OPEN ? inMsg[cell] : 0;
-          cum[p + 1] = cum[p] + black[p];
-          nw[p + 1] = v === WHITE ? p + 1 : nw[p];
-        }
-        const {left, right} = ln;
-        fw.fill(0, 0, (k + 1) * stride);
-        bw.fill(0, 0, (k + 1) * stride);
-        cover.fill(0, 0, n + 1);
-        fw[0] = 1;
-        // Cache the weighted black-run factors: each j block reuses them in
-        // the backward sweep. Using ratios keeps the white weight exactly 1.
-        const fac = this.weightCache;
-        for (let j = 0; j <= k; j++) {
-          const offset = j * stride, next = offset + stride;
-          const len = c[j], sep = +(j + 1 < k);
-          for (let p = left[j]; p <= right[j]; p++) {
-            const a = fw[offset + p];
-            if (!a) continue;
-            if (p < right[j]) fw[offset+p+1] += a * white[p];
-            if (j === k) continue;
-            const e = p + len;
-            const weight = nw[e] <= p && (!sep || white[e]) ? Math.exp(cum[e] - cum[p]) : 0;
-            fac[offset+p] = weight;
-            fw[next + e + sep] += a * weight;
-          }
-        }
-        this.work += (k + 1) * (right[0] + 1) * 8 + n * 10;
-        const total = fw[k * stride + n];
-        if (!total) continue;
-        bw[k * stride + n] = 1;
-        for (let j = k; j >= 0; j--) {
-          const offset = j * stride, next = offset + stride;
-          const len = c[j], sep = +(j + 1 < k);
-          for (let p = right[j]; p >= left[j]; p--) {
-            const a = fw[offset+p];
-            if (!a) continue;
-            let suffix = p < right[j] ? bw[offset+p+1] * white[p] : 0;
-            if (j !== k) {
-              const e = p + len, bwBlack = bw[next + e + sep] * fac[offset+p];
-              suffix += bwBlack;
-              cover[p] += a * bwBlack;
-              cover[e] -= a * bwBlack;
-            }
-            bw[offset+p] += suffix;
-          }
-        }
-        let sum = 0;
-        for (let p = 0; p < n; p++) {
-          sum += cover[p];
-          const cell = ix[p];
-          if (grid[cell]) continue;
-          const a = Math.max(1e-8, Math.min(1 - 1e-8, sum / total));
-          const message = Math.log(a / (1 - a)) - inMsg[cell];
-          outMsg[cell] = Math.max(-4, Math.min(4, 0.55 * message + 0.45 * outMsg[cell]));
-        }
-      }
+  function undo(mark) {
+    while (nt > mark) {
+      const e = trail[--nt]; live[e] = 1;
+      out[source[e]]++; inc[target[e]]++; support[label[e]]++;
     }
-    for (let cell = 0; cell < count; cell++) this.beliefOut[cell] = mh[cell] + mv[cell];
-    return this.beliefOut;
   }
-
-  candidates(state: State, count: number, belief: Float64Array | null): number[] {
-    const { width: w, height: h, lines, variant } = this;
-    this.work += 6 * this.count;
-    const items: { score: number, cell: number }[] = [];
-    for (let cell = 0; cell < state.board.length; cell++) {
-      if (state.board[cell]) continue;
-      const y = (cell / w) | 0, x = cell % w;
-      const row = state.odds[y], col = state.odds[h + x];
-      const a = row[x], b = col[y];
-      const ax = a * b, bx = (1 - a) * (1 - b);
-      const yLog = row[w] / lines[y].clue.length, xLog = col[h] / lines[h + x].clue.length;
-      const tight = 1 / (1 + Math.min(xLog, yLog)) + 0.5 / (1 + Math.max(xLog, yLog));
-      let neighbors = 0;
-      if (x && state.board[cell - 1]) neighbors++;
-      if (y && state.board[cell - w]) neighbors++;
-      if (x + 1 < w && state.board[cell + 1]) neighbors++;
-      if (y + 1 < h && state.board[cell + w]) neighbors++;
-      const split = Math.min(ax, bx) / Math.max(ax + bx, 1e-10);
-      const disagreement = Math.abs(a - b);
-      const jitter = ((Math.imul((cell + 1) ^ (variant * 65599), 0x9e3779b1) >>> 0) & 65535) / 65536;
-      const score = variant >= 5
-        ? belief ? Math.abs(belief[cell]) + 0.40 * tight + 0.18 * neighbors + 0.16 * jitter
-          : Math.abs(ax - bx) * (variant === 5 ? 4.4 : 2.8) + 0.35 * tight
-            + 0.16 * neighbors + (variant === 5 ? 0.08 : 0.45) * jitter
-        : belief ? Math.abs(belief[cell]) + 0.75 * tight + 0.08 * neighbors + 0.03 * jitter
-        : variant % 4 === 3
-        ? 4 * Math.abs(ax - bx) + 0.5 * tight + 0.1 * neighbors + 0.16 * jitter
-        : variant % 4 === 1
-        ? 3 * tight + split + 0.1 * neighbors + 0.1 * jitter
-        : variant % 4 === 2
-        ? 2 * disagreement + 2 * tight + 0.14 * neighbors + 0.18 * jitter
-        : 2.5 * tight + 0.38 * neighbors + 0.45 * split + 0.65 * disagreement;
-      if (items.length === count && score <= items[count - 1].score) continue;
-      let j = items.length;
-      if (j === count) j--;
-      while (j > 0 && score > items[j - 1].score) { items[j] = items[j - 1]; j--; }
-      items[j] = { score, cell };
-    }
-    return items.map(o => o.cell);
+  for (let lit = 0; lit < support.length; lit++) if (!support[lit]) eraseLiteral(lit ^ 2, 0);
+  if (!propagate()) return report(null);
+  // Every path visits the unique surviving node of a singleton boundary.
+  // Line choices on either side can therefore be combined independently.
+  const uf = Int32Array.from({length: cells}, (_, i) => i);
+  function find(x) {
+    while (x !== uf[x]) { uf[x] = uf[uf[x]]; x = uf[x]; }
+    return x;
   }
-
-  // Small-domain branching disjoins *entire* compatible line placements.
-  // Enumeration uses the same run/separator constraints as propagation,
-  // and refuses high-entropy lines to preserve the work envelope.
-  branchLine(state: State): State[] | null {
-    let bestId = -1, best = -Infinity;
-    for (let i = 0; i < this.lines.length; i++) {
-      const odds = state.odds[i], n = odds.length - 1;
-      if (n < 0 || odds[n] < 0.9 || odds[n] > 4.01) continue;
-      let open = 0, agreement = 0;
-      const ix = this.lines[i].indices;
-      for (let p = 0; p < n; p++) {
-        const cell = ix[p];
-        if (state.board[cell]) continue;
-        open++;
-        const other = i < this.height ? state.odds[this.height + cell % this.width][i]
-                    : state.odds[(cell / this.width) | 0][i - this.height];
-        agreement += Math.abs((odds[p] - 0.5) * (other - 0.5));
-      }
-      const score = (open + agreement) / Math.pow(2, odds[n] * 0.53);
-      if (score > best) { best = score; bestId = i; }
-    }
-    if (bestId < 0) return null;
-    const {indices: ix, clue, left, right} = this.lines[bestId];
-    const n = ix.length, k = clue.length, stride = n+1;
-    const known = this.mask;
-    const prefix = this.beforeWhite;
-    prefix[0] = 0;
-    const whiteRank = new Float64Array(n), blackRank = new Float64Array(n);
-    for (let p = 0; p < n; p++) {
-      const cell = ix[p];
-      known[p] = state.board[cell];
-      prefix[p+1] = known[p] === WHITE ? p + 1 : prefix[p];
-      if (known[p] !== OPEN) continue;
-      const prob = bestId < this.height ? state.odds[this.height + cell % this.width][bestId]
-                    : state.odds[(cell / this.width) | 0][bestId - this.height];
-      whiteRank[p] = Math.log(Math.max(1e-6, 1 - prob));
-      blackRank[p] = Math.log(Math.max(1e-6, prob));
-    }
-    const feasible = this.backward;
-    feasible.fill(0, 0, (k + 1) * stride);
-    feasible[k * stride + n] = 1;
-    for (let j = k; j >= 0; j--) {
-      const o = j * stride, after = o + stride;
-      const sep = +(j + 1 < k);
-      for (let p = right[j]; p >= left[j]; p--) {
-        if (p < right[j] && known[p] !== BLACK && feasible[o+p+1]) feasible[o+p] = 1;
-        const end = p + clue[j];
-        if (j < k && prefix[end] <= p && (!sep || known[end] !== BLACK) && feasible[after+end+sep]) feasible[o+p] = 1;
+  const isOpen = c => support[4*c] > 0 && support[4*c+1] > 0;
+  for (const {ix, cuts} of lines) {
+    let last = -1;
+    for (let p = 0; p < ix.length; p++) {
+      let viable = 0;
+      for (let u = cuts[p]; u < cuts[p+1] && viable < 2; u++) if (out[u] && (!p || inc[u])) viable++;
+      if (viable === 1) last = -1;
+      const c = ix[p];
+      if (isOpen(c)) {
+        if (last !== -1) uf[find(c)] = find(last);
+        last = c;
       }
     }
-    this.work += 6 * (k + 1) * (right[0] + 1) + this.count;
-    const ranked: {rank: number; moves: Move[]}[] = [];
-    const colors = new Uint8Array(n);
-    function enumerate(j: number, p: number, rank: number): void {
-      if (p === n) {
-        if (j === k) ranked.push({rank, moves: Array.from(ix, (cell, a) => ({cell, value: colors[a]})).filter((_, a) => known[a] === OPEN)});
-        return;
-      }
-      const offset = j * stride, sep = +(j + 1 < k);
-      if (p < right[j] && known[p] !== BLACK && feasible[offset+p+1]) {
-        colors[p] = WHITE;
-        enumerate(j, p+1, rank + whiteRank[p]);
-      }
-      const end = p + clue[j];
-      if (j < k && prefix[end] <= p && (!sep || known[end] !== BLACK) && feasible[offset+stride+end+sep]) {
-        colors.fill(BLACK, p, end);
-        if (sep) colors[end] = WHITE;
-        for (let a = p; a < end; a++) rank += blackRank[a];
-        enumerate(j+1, end+sep, rank + (sep ? whiteRank[end] : 0));
-      }
-    }
-    enumerate(0, 0, 0);
-    const outputs: State[] = [];
-    ranked.sort((a,b) => b.rank - a.rank);
-    for (const candidate of ranked) {
-      const next = this.clone(state);
-      if (this.propagate(next, candidate.moves)) outputs.push(next);
-    }
-    return outputs;
   }
-
-  solve(budget: number, variant: number): boolean {
-    this.variant = variant;
-    this.bpCalls = 0;
-    this.msgRow.fill(0); this.msgCol.fill(0);
-    this.limit = this.work + budget;
-    const root = { board: new Uint8Array(this.count), odds: new Array(this.lines.length), remaining: this.count };
-    if (!this.propagate(root, null)) return false;
-    return this.search(root, 0);
+  const components = new Map();
+  for (let c = 0; c < cells; c++) if (isOpen(c)) {
+    const id = find(c);
+    if (!components.has(id)) components.set(id, []);
+    components.get(id).push(c);
   }
-
-  search(state: State, depth: number): boolean {
-    const { width: w, height: h } = this;
+  const list = Array.from(components.values()).sort((a,b) => a.length-b.length);
+  largestComponent = list.at(-1)?.length || 0;
+  const rowMsg = new Float64Array(cells), colMsg = new Float64Array(cells);
+  const f = new Float64Array(nn), b = new Float64Array(nn);
+  const factor = new Float64Array(ne);
+  const prior = new Float64Array(cells);
+  const blackWeight = new Float64Array(cells);
+  const sums = new Float64Array(cells * 2);
+  // Sum-product over the live diagrams informs the value order. Hard
+  // propagation always uses exact support counters, including during probes.
+  function belief(lineIds, rounds) {
+    for (let r = 0; r < rounds; r++) for (const lid of lineIds) {
+      const {cuts, ix, begin, end} = lines[lid];
+      const incoming = lid < height ? colMsg : rowMsg, outgoing = lid < height ? rowMsg : colMsg;
+      let open = false;
+      for (const c of ix) if (isOpen(c)) {open = true; break;}
+      if (!open) continue;
+      const first = cuts[0], finish = cuts.at(-1);
+      f.fill(0, first, finish); b.fill(0, first, finish);
+      f[first] = 1; b[finish-1] = 1;
+      for (const c of ix) {
+        sums[c*2] = 0; sums[c*2+1] = 0;
+        blackWeight[c] = isOpen(c) ? Math.exp(incoming[c]+prior[c]) : 1;
+      }
+      for (let e = begin; e < end; e++) if (live[e]) {
+        const lit = label[e], c = lit >> 2;
+        const a = (lit & 1) ? blackWeight[c] : 1;
+        factor[e] = a; f[target[e]] += f[source[e]] * a;
+      }
+      for (let e = end-1; e >= begin; e--) if (live[e]) {
+        const w = b[target[e]] * factor[e];
+        b[source[e]] += w;
+        const lit = label[e];
+        sums[(lit >> 2)*2 + (lit & 1)] += f[source[e]] * w;
+      }
+      for (const c of ix) if (isOpen(c)) {
+        const m = Math.log(sums[2*c+1] / sums[2*c]) - incoming[c] - prior[c];
+        outgoing[c] = Math.max(-cap, Math.min(cap, outgoing[c]*(1-blend) + blend*m));
+      }
+      work += (end-begin) * 2;
+    }
+  }
+  const conflictRow = new Float64Array(height), conflictCol = new Float64Array(width);
+  const noise = new Float64Array(cells);
+  function assign(c, color) {
+    eraseLiteral(4*c + (color ^ 1), 1+c);
+    return propagate();
+  }
+  for (const comp of list) {
+    const lineIds = Array.from(new Set(comp.flatMap(c => [(c/width)|0, height+c%width]))).sort((a,b)=>a-b);
+    const first = nt;
+    const frames = [];
+    let fresh = true, sinceRefresh = 0, cut = initialCut, epoch = 0, absoluteFailures = 0;
+    function setNoise() {
+      for (const c of comp) {
+        let x = Math.imul(c+17, 0x9e3779b1) ^ Math.imul(epoch+1, 0x5bd1e995);
+        x = Math.imul(x ^ (x >>> 16), 0x85ebca6b);
+        noise[c] = (x >>> 0) / 4294967296; prior[c] = (noise[c]-0.5)*seedBias + (hint && hint[c] ? (hint[c]===2 ? bias : -bias) : 0);
+      }
+    }
+    setNoise();
     while (true) {
-      if (state.remaining === 0) { this.answer = state.board; return true; }
-      if (this.work > this.limit) return false;
-      if (this.variant === 8 && depth % 3 === 0) {
-        const choices = this.branchLine(state);
-        if (choices) {
-          while (choices.length > 1) {
-            const next = choices.shift()!;
-            if (this.search(next, depth + 1)) return true;
-            if (this.work > this.limit) return false;
-          }
-          if (!choices.length) return false;
-          state = choices[0];
-          depth++;
+      if (work > budget) return report(null);
+      if (fresh || sinceRefresh >= refresh) {
+        belief(lineIds, fresh ? warm : 1);
+        sinceRefresh = 0; fresh = false;
+      }
+      let cell = -1, score = -Infinity, leftNow=0;
+      for (const c of comp) if (isOpen(c)) {
+        const y = (c / width) | 0, x = c % width, l = c*4;
+        const tight = 1/Math.min(support[l]+support[l+1], support[l+2]+support[l+3]);
+        leftNow++; const adjacent = neighbor ? +(x===0 || !isOpen(c-1)) + +(x===width-1 || !isOpen(c+1)) +
+                    +(y===0 || !isOpen(c-width)) + +(y===height-1 || !isOpen(c+width)) : 0;
+        const s = (hint && !hint[c] ? frontier : 0) + Math.abs(rowMsg[c]+colMsg[c]+prior[c]) + tight + neighbor*adjacent + noise[c]*(jitter + 0.02*(epoch%8)) +
+                  Math.log1p(conflictRow[y]+conflictCol[x]) * (faults+0.05*(epoch%4));
+        if (s > score) {score = s; cell = c;}
+      }
+      if (comp.length===largestComponent && leftNow+12<bestOpen) {
+        bestOpen=leftNow;
+        stats.near=Uint8Array.from({length:cells},(_,c)=> !support[c*4] ? 2 : !support[c*4+1] ? 1 : 0);
+        stats.left=leftNow;
+        work+=cells;
+      }
+      work += comp.length;
+      if (cell === -1) break;
+      const color = +(rowMsg[cell]+colMsg[cell]+prior[cell] > 0);
+      frames.push({mark: nt, cell, second: color^1, firstFailure: null});
+      sinceRefresh++;
+      if (assign(cell, color)) continue;
+      let required = explain(frames);
+      for (;;) {
+        absoluteFailures++;
+        if (conflict !== -1) {conflictRow[(conflict/width)|0]++; conflictCol[conflict%width]++;}
+        if (work > budget) return report(null);
+        if (absoluteFailures >= cut) {
+          undo(first); frames.length = 0; epoch++; absoluteFailures = 0;
+          cut = Math.min(16384, Math.floor(cut*1.6)); fresh = true; setNoise();
+          break;
+        }
+        while (frames.length && !required.has(frames[frames.length-1].cell)) undo(frames.pop().mark);
+        if (!frames.length) return report(null);
+        const d = frames[frames.length-1];
+        undo(d.mark);
+        required.delete(d.cell);
+        if (d.firstFailure !== null) {
+          // Both colors failed. Resolve their explanations on this decision.
+          for (const c of d.firstFailure) required.add(c);
+          frames.pop();
           continue;
         }
+        d.firstFailure = required;
+        if (assign(d.cell, d.second)) break;
+        required = explain(frames);
       }
-      // Run two exact probes for each selected cell. A failing probe proves
-      // its opposite; agreement by both sides is also a proof.
-      const useBelief = (this.variant === 4 || this.variant === 7) && this.count >= 1400;
-      const belief = useBelief ? this.beliefs(state) : null;
-      const candidates = this.candidates(state, this.count < 1100 ? 10 : this.variant >= 5 ? 1 : useBelief ? 3 : this.variant % 4 === 3 ? 5 : depth < 5 ? 24 : 8, belief);
-      let commit: State | null = null;
-      let best: [State, State] | null = null;
-      let bestScore = -Infinity;
-      let chosen = -1;
-      for (const cell of candidates) {
-        if (best && this.work > this.limit) break;
-        const white = this.clone(state);
-        const black = this.clone(state);
-        const a = this.propagate(white, [{ cell, value: WHITE }]);
-        if (a && white.remaining === 0) { this.answer = white.board; return true; }
-        const b = this.propagate(black, [{ cell, value: BLACK }]);
-        if (b && black.remaining === 0) { this.answer = black.board; return true; }
-        if (!a && !b) return false;
-        if (!a || !b) { commit = a ? white : black; break; }
-
-        if (state.remaining - Math.max(white.remaining, black.remaining) > 1) {
-          this.work += this.count;
-          const shared: Move[] = [];
-          for (let p = 0; p < this.count; p++) {
-            if (!state.board[p] && white.board[p] && white.board[p] === black.board[p]) {
-              shared.push({ cell: p, value: white.board[p] });
-            }
-          }
-          if (shared.length) {
-            if (!this.propagate(state, shared)) return false;
-            commit = state;
-            break;
-          }
-        }
-        const g1 = state.remaining - white.remaining, g2 = state.remaining - black.remaining;
-        const y = (cell / w) | 0, x = cell % w;
-        const confidence = Math.abs(state.odds[y][x] + state.odds[h + x][y] - 1);
-        const score = belief ? Math.abs(belief[cell]) + 0.3 * Math.log2(g1 + g2)
-          : this.variant % 4 === 3
-          ? 6 * confidence + Math.log2(g1 + g2)
-          : 4 * Math.min(g1, g2) + Math.max(g1, g2);
-        if (score > bestScore) { bestScore = score; best = [white, black]; chosen = cell; }
-      }
-      if (commit) { state = commit; continue; }
-      if (!best || this.work > this.limit) return false;
-      const y = (chosen / w) | 0, x = chosen % w;
-      const a = state.odds[y][x], b = state.odds[h + x][y];
-      const preferBlack = a + b > 1;
-      const [white, black] = best;
-      // In near ties prefer the branch that immediately resolves more cells.
-      const chooseBlack = belief ? belief[chosen] > 0 : this.variant < 5 && Math.abs(a + b - 1) < 0.16
-        ? black.remaining < white.remaining
-        : preferBlack;
-      if (this.search(chooseBlack ? black : white, depth + 1)) return true;
-      if (this.work > this.limit) return false;
-      state = chooseBlack ? white : black;
-      depth++;
     }
   }
+  const answer = Uint8Array.from({length:cells},(_,c)=>support[4*c+1] ? 2 : 1);
+  return report(answer);
+}
 
-  write(id: string): void {
-    const rows: string[] = [];
-    const { width: w, height: h, answer } = this;
-    for (let y = 0; y < h; y++) {
-      let row = '';
-      for (let x = 0; x < w; x++) row += answer?.[y * w + x] === BLACK ? '#' : '.';
-      rows.push(row);
+
+// Keep the most complete propagated board as a branching hint for later
+// attempts. A local repair may fix a distant patch only within that attempt.
+function revisit(p, mode, style, quota, weight, focus, radius) {
+  const a=orient(p,mode), stats={work:0};
+  const hint=weight || focus || radius ? (p.near && Uint8Array.from(a.map,c=>p.near[c])) : null;
+  const peer = p.peer && Uint8Array.from(a.map, c => p.peer[c]);
+  if (hint && radius) {
+    const dist=new Int16Array(hint.length).fill(127);
+    for(let c=0;c<hint.length;c++){
+      // A disagreement between independent searches is also a repair center.
+      const differs = peer && peer[c] && hint[c] !== peer[c];
+      let d = hint[c] && !differs ? 127 : 0;
+      if(c%a.w) d=Math.min(d,dist[c-1]+1);
+      if(c>=a.w) d=Math.min(d,dist[c-a.w]+1);
+      dist[c]=d;
     }
-    mkdirSync(join(output, id), { recursive: true });
-    writeFileSync(join(output, id, 'solution.txt'), rows.join('\n') + '\n');
+    for(let c=hint.length-1;c>=0;c--){
+      let d=dist[c];
+      if(c%a.w+1<a.w) d=Math.min(d,dist[c+1]+1);
+      if(c+a.w<hint.length) d=Math.min(d,dist[c+a.w]+1);
+      dist[c]=d;
+      if(d>radius && (!peer || peer[c]===hint[c])) a.board[c]=hint[c];
+    }
+  }
+  const model=solveMdd(a.w,a.h,a.clues,a.board,quota,stats,style,hint,weight,focus);
+  if (model) {
+    const answer=new Uint8Array(model.length);
+    for (let i=0;i<model.length;i++) answer[a.map[i]]=model[i];
+    if (!satisfies(p,answer)) throw Error('inconsistent search result');
+    save(p,answer);
+    p.solved=true;
+  } else if (stats.near) {
+    const partial = new Uint8Array(a.map.length);
+    let open = 0;
+    for (let c=0; c<a.map.length; c++) {
+      const value = stats.near[c];
+      open += +(value===0);
+      partial[a.map[c]] = value;
+    }
+    // Count the whole grid even if this search was split into components.
+    // A better repair can seed another repair. Keep an independent view to
+    // avoid fixing deductions that relied on the same local assumptions.
+    if (p.left===undefined || open<p.left) {
+      if (!radius && p.near) p.peer=p.near;
+      p.near=partial;
+      p.left=open;
+    } else if (!radius) p.peer=partial;
+  }
+  return stats.work;
+}
+
+
+// Keep one deterministic budget for the batch. Each pending puzzle receives
+// a share before the next pass. The bounded list also caps model rebuilds.
+const puzzles = readdirSync(inputDir, {withFileTypes:true})
+  .filter(entry=>entry.isDirectory()).map(entry=>entry.name).sort().map(loadPuzzle);
+for (const puzzle of puzzles) {
+  puzzle.solved = !puzzle.board.includes(0) && satisfies(puzzle,puzzle.board);
+  save(puzzle,puzzle.solved ? puzzle.board : null);
+}
+let available = 820_000_000;
+// Orientation, search style, work grant, hint strength, priority for cells
+// previously left open, and radius of the unlocked repair neighborhood.
+const passes = [
+  [0,0,110e6,0,0,0], [3,1,130e6,0,0,0],
+  [1,0,25e6,1,5,1], [4,0,35e6,0.8,4,3], [0,2,130e6,0,0,0],
+  [7,0,42e6,0.6,4,6],
+  [3,0,48e6,0.6,4,9], [0,1,78e6,0,0,0], [6,2,85e6,0.5,5,0],
+  [2,0,110e6,0.7,4,12], [5,1,135e6,0,2,0]
+];
+for (const [orientation,style,quota,weight,focus,radius] of passes) {
+  const pending = puzzles.filter(p=>!p.solved && (!radius || p.near));
+  for (const [i,p] of pending.entries()) {
+    const grant = Math.min(quota, Math.floor(available/(pending.length-i)));
+    if (grant<1e6) break;
+    available -= revisit(p,orientation,style,grant,weight,focus,radius);
   }
 }
 
-const ids = readdirSync(input, { withFileTypes: true }).filter(item => item.isDirectory()).map(item => item.name).sort();
-let totalWork = 0;
-const unsolved: { id: string; p: Puzzle }[] = [];
-for (const id of ids) {
-  const p = new Puzzle(readFileSync(join(input, id, 'puzzle.txt'), 'utf8'));
-  // Always emit a well-formed result, including for instances we cannot solve.
-  if (p.solve(Math.max(0, Math.min(22_000_000, TOTAL_WORK - totalWork)), 0)) p.write(id);
-  else { p.write(id); unsolved.push({ id, p }); }
-  totalWork += p.work;
-}
-// Smaller residual problems are a better use of the shared operation budget.
-unsolved.sort((a, b) => a.p.count - b.p.count);
-for (const [variant, budget] of [[1, 50_000_000], [2, 110_000_000], [7, 540_000_000], [5, 160_000_000], [8, 130_000_000], [4, 75_000_000]]) {
-  for (let i = 0; i < unsolved.length && totalWork < TOTAL_WORK;) {
-    const { id, p } = unsolved[i];
-    const initial = p.work;
-    const grant = Math.min(p.count < 2700 ? budget * 2 : budget, TOTAL_WORK - totalWork);
-    if (p.solve(grant, variant)) { p.write(id); unsolved.splice(i, 1); }
-    else i++;
-    totalWork += p.work - initial;
-  }
-}
